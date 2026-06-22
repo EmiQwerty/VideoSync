@@ -1,0 +1,4 @@
+project_id = "videosync"
+
+[functions.publish-video]
+verify_jwt = true
