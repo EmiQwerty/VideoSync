@@ -66,6 +66,27 @@ button { color: inherit; }
 .field textarea:focus { border-color: rgba(130,231,196,.65); box-shadow: 0 0 0 3px rgba(130,231,196,.06); }
 .field textarea::placeholder { color: #596172; }
 
+.toggle-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-top: 18px;
+  padding: 14px 15px; border: 1px solid var(--line); border-radius: 13px; background: var(--panel);
+}
+.toggle-copy { display: grid; gap: 4px; }
+.toggle-copy strong { font-size: 13px; color: #eef1f7; }
+.toggle-copy small { color: #7f8798; font-size: 11px; line-height: 1.4; }
+.toggle-switch { position: relative; flex: 0 0 auto; width: 52px; height: 30px; display: inline-flex; align-items: center; }
+.toggle-switch input { position: absolute; inset: 0; opacity: 0; cursor: pointer; margin: 0; }
+.toggle-slider {
+  width: 52px; height: 30px; border-radius: 999px; background: #252c3a; border: 1px solid #353d4d;
+  transition: background .2s ease, border-color .2s ease; position: relative;
+}
+.toggle-slider::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%;
+  background: #f5f7fb; transition: transform .2s ease; box-shadow: 0 2px 8px rgba(0,0,0,.25);
+}
+.toggle-switch.on .toggle-slider { background: rgba(93,215,173,.2); border-color: rgba(93,215,173,.55); }
+.toggle-switch.on .toggle-slider::after { transform: translateX(22px); background: var(--accent); }
+.toggle-switch input:disabled { cursor: wait; }
+
 .platforms { border: 0; padding: 0; margin: 23px 0 0; }
 .platform-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .platform-card { min-width: 0; display: grid; grid-template-columns: 34px 1fr 18px; align-items: center; gap: 8px; padding: 11px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); cursor: pointer; color: #9da4b3; text-align: left; transition: .2s; }
@@ -87,6 +108,26 @@ button { color: inherit; }
 .publish-button:disabled { opacity: .65; cursor: wait; }
 
 .history-panel { padding-top: 100px; min-width: 0; }
+.connections-panel { margin-bottom: 34px; }
+.connection-list { display: grid; gap: 9px; }
+.connection-card {
+  display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; align-items: center; gap: 11px;
+  padding: 11px; border: 1px solid var(--line); background: rgba(16,21,33,.78); border-radius: 13px;
+}
+.connection-icon {
+  width: 40px; height: 40px; display: grid; place-items: center; border-radius: 10px;
+  color: var(--platform-color); background: color-mix(in srgb, var(--platform-color) 10%, #161c29);
+}
+.connection-copy { min-width: 0; display: grid; gap: 2px; }
+.connection-copy strong { font-size: 12px; }
+.connection-copy small { color: #727b8d; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.connection-card > button {
+  min-height: 31px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px;
+  border-radius: 8px; cursor: pointer; font-size: 10px; font-weight: 700;
+}
+.connection-card > button.connect { color: #07110e; border: 1px solid var(--accent); background: var(--accent); }
+.connection-card > button.disconnect { color: #9aa2b2; border: 1px solid var(--line); background: #151b27; }
+.connection-card > button:disabled { opacity: .55; cursor: wait; }
 .section-heading { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 18px; }
 .section-heading h2 { margin: 7px 0 0; font: 700 20px "Manrope"; letter-spacing: -.6px; }
 .section-heading button { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); cursor: pointer; }
@@ -124,6 +165,7 @@ button { color: inherit; }
   .hero-copy h1 { font-size: 41px; letter-spacing: -2.2px; }
   .hero-copy p { font-size: 14px; }
   .dropzone { min-height: 180px; padding: 22px 15px; }
+  .toggle-row { align-items: flex-start; }
   .platform-grid { grid-template-columns: 1fr; }
   .platform-card { grid-template-columns: 38px 1fr 20px; padding: 10px 12px; }
   .platform-card > span:nth-child(2) { font-size: 13px; }

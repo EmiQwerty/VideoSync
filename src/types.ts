@@ -1,6 +1,15 @@
 export type Platform = "youtube" | "instagram" | "tiktok";
 export type JobStatus = "draft" | "uploading" | "processing" | "completed" | "partial" | "failed";
 
+export interface SocialConnection {
+  platform: Platform;
+  external_user_id: string | null;
+  account_name: string | null;
+  scopes: string[];
+  expires_at: string | null;
+  updated_at: string;
+}
+
 export interface PublishResult {
   platform: Platform;
   ok: boolean;

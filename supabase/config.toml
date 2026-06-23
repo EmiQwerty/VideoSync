@@ -2,3 +2,6 @@ project_id = "videosync"
 
 [functions.publish-video]
 verify_jwt = true
+
+[functions.social-oauth]
+verify_jwt = false

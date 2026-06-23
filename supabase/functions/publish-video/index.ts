@@ -16,6 +16,17 @@ interface PublishResult {
   error?: string;
 }
 
+interface SocialConnection {
+  userId: string;
+  platform: Platform;
+  externalUserId: string | null;
+  tokenPayload: {
+    accessToken?: string;
+    refreshToken?: string;
+  };
+  expiresAt: string | null;
+}
+
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
@@ -27,6 +38,8 @@ const JSON_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
 };
 const PLATFORMS = new Set<Platform>(["youtube", "instagram", "tiktok"]);
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
 function env(name: string): string {
   const value = Deno.env.get(name);
@@ -36,6 +49,67 @@ function env(name: string): string {
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
+}
+
+function fromBase64url(value: string): Uint8Array {
+  const normalized = value.replaceAll("-", "+").replaceAll("_", "/");
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+  return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0));
+}
+
+function base64url(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replaceAll("=", "");
+}
+
+async function encryptionKey(): Promise<CryptoKey> {
+  const raw = Uint8Array.from(atob(env("SOCIAL_TOKEN_ENCRYPTION_KEY")), (c) =>
+    c.charCodeAt(0)
+  );
+  if (raw.byteLength !== 32) {
+    throw new Error("SOCIAL_TOKEN_ENCRYPTION_KEY deve contenere 32 byte in base64");
+  }
+  return crypto.subtle.importKey(
+    "raw",
+    raw,
+    "AES-GCM",
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+async function decryptTokenPayload(value: string): Promise<SocialConnection["tokenPayload"]> {
+  const payload = JSON.parse(value);
+  if (payload?.v !== 1 || !payload.iv || !payload.data) {
+    throw new Error("Formato credenziali social non valido");
+  }
+  const plaintext = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: fromBase64url(payload.iv) },
+    await encryptionKey(),
+    fromBase64url(payload.data),
+  );
+  return JSON.parse(decoder.decode(plaintext));
+}
+
+async function encryptTokenPayload(
+  payload: SocialConnection["tokenPayload"],
+): Promise<string> {
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ciphertext = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv },
+      await encryptionKey(),
+      encoder.encode(JSON.stringify(payload)),
+    ),
+  );
+  return JSON.stringify({
+    v: 1,
+    iv: base64url(iv),
+    data: base64url(ciphertext),
+  });
 }
 
 async function apiError(response: Response): Promise<string> {
@@ -143,6 +217,54 @@ async function verifyJobOwner(jobId: string, userId: string): Promise<void> {
   }
 }
 
+async function socialConnection(
+  userId: string,
+  platform: Platform,
+): Promise<SocialConnection> {
+  const url = new URL(`${env("SUPABASE_URL")}/rest/v1/social_connections`);
+  url.searchParams.set(
+    "select",
+    "external_user_id,token_payload,expires_at",
+  );
+  url.searchParams.set("user_id", `eq.${userId}`);
+  url.searchParams.set("platform", `eq.${platform}`);
+  const response = await fetch(url, { headers: adminHeaders() });
+  await ensureOk(response, `Connessione ${platform}`);
+  const row = (await response.json())[0];
+  if (!row) {
+    throw new Error(
+      `${platform}: account non collegato. Collegalo da VideoSync prima di pubblicare`,
+    );
+  }
+  return {
+    userId,
+    platform,
+    externalUserId: row.external_user_id,
+    tokenPayload: await decryptTokenPayload(row.token_payload),
+    expiresAt: row.expires_at,
+  };
+}
+
+async function updateConnectionTokens(
+  connection: SocialConnection,
+  tokenPayload: SocialConnection["tokenPayload"],
+  expiresIn: number,
+): Promise<void> {
+  const url = new URL(`${env("SUPABASE_URL")}/rest/v1/social_connections`);
+  url.searchParams.set("user_id", `eq.${connection.userId}`);
+  url.searchParams.set("platform", `eq.${connection.platform}`);
+  const response = await fetch(url, {
+    method: "PATCH",
+    headers: adminHeaders(),
+    body: JSON.stringify({
+      token_payload: await encryptTokenPayload(tokenPayload),
+      expires_at: new Date(Date.now() + expiresIn * 1000).toISOString(),
+    }),
+  });
+  await ensureOk(response, `Aggiornamento token ${connection.platform}`);
+  connection.tokenPayload = tokenPayload;
+}
+
 async function saveResult(jobId: string, result: PublishResult): Promise<void> {
   const response = await fetch(
     `${env("SUPABASE_URL")}/rest/v1/publish_results?on_conflict=job_id,platform`,
@@ -202,14 +324,20 @@ async function downloadVideo(videoUrl: string) {
   return { bytes, contentType };
 }
 
-async function youtubeAccessToken(): Promise<string> {
+async function youtubeAccessToken(
+  connection: SocialConnection,
+): Promise<string> {
+  const refreshToken = connection.tokenPayload.refreshToken;
+  if (!refreshToken) {
+    throw new Error("YouTube: refresh token mancante; ricollega l'account");
+  }
   const response = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       client_id: env("YOUTUBE_CLIENT_ID"),
       client_secret: env("YOUTUBE_CLIENT_SECRET"),
-      refresh_token: env("YOUTUBE_REFRESH_TOKEN"),
+      refresh_token: refreshToken,
       grant_type: "refresh_token",
     }),
   });
@@ -250,6 +378,11 @@ async function youtubeAccessToken(): Promise<string> {
     throw new Error("YouTube OAuth: access token già scaduto");
   }
 
+  await updateConnectionTokens(
+    connection,
+    { ...connection.tokenPayload, accessToken },
+    Number(data.expires_in ?? 3600),
+  );
   return accessToken;
 }
 
@@ -259,11 +392,22 @@ function youtubeTitle(caption: string): string {
   return `${clean.slice(0, 92).trim()} #Shorts`;
 }
 
+function youtubeTags(caption: string): string[] {
+  const tags = new Set<string>(["Shorts"]);
+  for (const match of caption.matchAll(/#([\p{L}\p{N}_-]+)/gu)) {
+    const tag = match[1]?.trim();
+    if (tag) tags.add(tag.slice(0, 30));
+    if (tags.size >= 15) break;
+  }
+  return [...tags];
+}
+
 async function publishYouTube(
   videoUrl: string,
   caption: string,
+  connection: SocialConnection,
 ): Promise<PublishResult> {
-  const accessToken = await youtubeAccessToken();
+  const accessToken = await youtubeAccessToken(connection);
 
   // Verifica che il token sia effettivamente accettato dalla YouTube Data API
   // e associato a un canale, prima di scaricare e caricare il video.
@@ -304,6 +448,7 @@ async function publishYouTube(
         snippet: {
           title: youtubeTitle(caption),
           description,
+          tags: youtubeTags(caption),
           categoryId: Deno.env.get("YOUTUBE_CATEGORY_ID") ?? "22",
         },
         status: {
@@ -336,14 +481,14 @@ async function publishYouTube(
   };
 }
 
-function metaUrl(path: string): string {
-  return `https://graph.facebook.com/${env("META_GRAPH_API_VERSION")}/${path}`;
+function instagramUrl(path: string): string {
+  return `https://graph.instagram.com/${env("META_GRAPH_API_VERSION")}/${path}`;
 }
 
 async function waitInstagramContainer(id: string, token: string) {
   const attempts = Number(Deno.env.get("INSTAGRAM_STATUS_ATTEMPTS") ?? 30);
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const url = new URL(metaUrl(id));
+    const url = new URL(instagramUrl(id));
     url.searchParams.set("fields", "status_code,status");
     url.searchParams.set("access_token", token);
     const response = await fetch(url);
@@ -361,10 +506,35 @@ async function waitInstagramContainer(id: string, token: string) {
 async function publishInstagram(
   videoUrl: string,
   caption: string,
+  connection: SocialConnection,
 ): Promise<PublishResult> {
-  const token = env("INSTAGRAM_ACCESS_TOKEN");
-  const userId = env("INSTAGRAM_IG_USER_ID");
-  const create = await fetch(metaUrl(`${userId}/media`), {
+  let token = connection.tokenPayload.accessToken;
+  const userId = connection.externalUserId;
+  if (!token || !userId) {
+    throw new Error("Instagram: connessione incompleta; ricollega l'account");
+  }
+
+  if (
+    connection.expiresAt &&
+    new Date(connection.expiresAt).getTime() < Date.now() + 7 * 24 * 60 * 60_000
+  ) {
+    const refreshUrl = new URL("https://graph.instagram.com/refresh_access_token");
+    refreshUrl.search = new URLSearchParams({
+      grant_type: "ig_refresh_token",
+      access_token: token,
+    }).toString();
+    const refreshResponse = await fetch(refreshUrl);
+    await ensureOk(refreshResponse, "Instagram: rinnovo token");
+    const refreshed = await refreshResponse.json();
+    token = refreshed.access_token;
+    await updateConnectionTokens(
+      connection,
+      { accessToken: token },
+      Number(refreshed.expires_in ?? 5_184_000),
+    );
+  }
+
+  const create = await fetch(instagramUrl(`${userId}/media`), {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
@@ -380,7 +550,7 @@ async function publishInstagram(
   if (!containerId) throw new Error("Instagram: container ID mancante");
 
   await waitInstagramContainer(containerId, token);
-  const publish = await fetch(metaUrl(`${userId}/media_publish`), {
+  const publish = await fetch(instagramUrl(`${userId}/media_publish`), {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
@@ -401,41 +571,136 @@ async function publishInstagram(
 async function publishTikTok(
   videoUrl: string,
   caption: string,
+  connection: SocialConnection,
 ): Promise<PublishResult> {
+  const accessToken = await tiktokAccessToken(connection);
+  const creatorResponse = await fetch(
+    "https://open.tiktokapis.com/v2/post/publish/creator_info/query/",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8",
+      },
+      body: "{}",
+    },
+  );
+  const creator = await tiktokJson(
+    creatorResponse,
+    "TikTok: verifica creator",
+  );
+  const privacyOptions = creator?.data?.privacy_level_options;
+  if (!Array.isArray(privacyOptions) || privacyOptions.length === 0) {
+    throw new Error("TikTok: nessuna opzione privacy disponibile");
+  }
+
+  const requestedPrivacy = Deno.env.get("TIKTOK_PRIVACY_LEVEL") ?? "SELF_ONLY";
+  if (!privacyOptions.includes(requestedPrivacy)) {
+    throw new Error(
+      `TikTok: privacy ${requestedPrivacy} non disponibile; opzioni: ${
+        privacyOptions.join(", ")
+      }`,
+    );
+  }
+
   const response = await fetch(
     "https://open.tiktokapis.com/v2/post/publish/video/init/",
     {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${env("TIKTOK_ACCESS_TOKEN")}`,
+        Authorization: `Bearer ${accessToken}`,
         "Content-Type": "application/json; charset=UTF-8",
       },
       body: JSON.stringify({
         post_info: {
           title: caption,
-          privacy_level: Deno.env.get("TIKTOK_PRIVACY_LEVEL") ?? "SELF_ONLY",
-          disable_duet: true,
-          disable_comment: false,
-          disable_stitch: true,
+          privacy_level: requestedPrivacy,
+          disable_duet: creator.data.duet_disabled === true,
+          disable_comment: creator.data.comment_disabled === true,
+          disable_stitch: creator.data.stitch_disabled === true,
         },
         source_info: { source: "PULL_FROM_URL", video_url: videoUrl },
       }),
     },
   );
-  await ensureOk(response, "TikTok: pubblicazione");
-  const id = (await response.json())?.data?.publish_id;
+  const data = await tiktokJson(response, "TikTok: pubblicazione");
+  const id = data?.data?.publish_id;
   if (!id) throw new Error("TikTok: publish_id mancante");
   return { platform: "tiktok", ok: true, id, status: "processing" };
+}
+
+async function tiktokAccessToken(
+  connection: SocialConnection,
+): Promise<string> {
+  const refreshToken = connection.tokenPayload.refreshToken;
+  if (!refreshToken) {
+    throw new Error("TikTok: refresh token mancante; ricollega l'account");
+  }
+
+  const response = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Cache-Control": "no-cache",
+    },
+    body: new URLSearchParams({
+      client_key: env("TIKTOK_CLIENT_KEY"),
+      client_secret: env("TIKTOK_CLIENT_SECRET"),
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+    }),
+  });
+  await ensureOk(response, "TikTok OAuth");
+  const data = await response.json();
+  if (data.error) {
+    throw new Error(
+      `TikTok OAuth: ${data.error_description ?? data.error}`,
+    );
+  }
+  if (!String(data.scope ?? "").split(",").includes("video.publish")) {
+    throw new Error("TikTok OAuth: manca lo scope video.publish");
+  }
+  if (!data.access_token) throw new Error("TikTok OAuth: access token mancante");
+
+  await updateConnectionTokens(
+    connection,
+    {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || refreshToken,
+    },
+    Number(data.expires_in ?? 86400),
+  );
+  return data.access_token;
+}
+
+async function tiktokJson(
+  response: Response,
+  service: string,
+): Promise<Record<string, any>> {
+  await ensureOk(response, service);
+  const data = await response.json();
+  const error = data?.error;
+  if (error?.code && error.code !== "ok") {
+    throw new Error(
+      `${service}: ${error.message || error.code} (${error.code})`,
+    );
+  }
+  return data;
 }
 
 function publishPlatform(
   platform: Platform,
   videoUrl: string,
   caption: string,
+  connection: SocialConnection,
 ): Promise<PublishResult> {
-  if (platform === "youtube") return publishYouTube(videoUrl, caption);
-  if (platform === "instagram") return publishInstagram(videoUrl, caption);
-  return publishTikTok(videoUrl, caption);
+  if (platform === "youtube") {
+    return publishYouTube(videoUrl, caption, connection);
+  }
+  if (platform === "instagram") {
+    return publishInstagram(videoUrl, caption, connection);
+  }
+  return publishTikTok(videoUrl, caption, connection);
 }
 
 Deno.serve(async (req) => {
@@ -443,9 +708,10 @@ Deno.serve(async (req) => {
   if (req.method !== "POST") return json({ error: "Metodo non consentito" }, 405);
 
   let payload: PublishRequest;
+  let userId: string;
   try {
     payload = await parsePayload(req);
-    const userId = await authenticatedUserId(req);
+    userId = await authenticatedUserId(req);
     await verifyJobOwner(payload.jobId, userId);
     await updateJob(payload.jobId, "processing");
   } catch (error) {
@@ -456,7 +722,13 @@ Deno.serve(async (req) => {
   for (const platform of payload.platforms) {
     let result: PublishResult;
     try {
-      result = await publishPlatform(platform, payload.videoUrl, payload.caption);
+      const connection = await socialConnection(userId, platform);
+      result = await publishPlatform(
+        platform,
+        payload.videoUrl,
+        payload.caption,
+        connection,
+      );
     } catch (error) {
       console.error(`[${platform}]`, error);
       result = {

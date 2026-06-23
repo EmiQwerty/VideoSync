@@ -2,6 +2,7 @@ node_modules/
 dist/
 .env
 .env.local
+supabase/.env.tiktok
 src-tauri/target/
 src-tauri/gen/
 .DS_Store

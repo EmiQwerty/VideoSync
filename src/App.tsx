@@ -6,21 +6,38 @@ import {
   Film,
   History,
   Instagram,
+  Link2,
   LoaderCircle,
   Music2,
   Play,
   RotateCw,
   Send,
   UploadCloud,
+  Unlink,
   X,
 } from "lucide-react";
 import { ChangeEvent, DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as tus from "tus-js-client";
+import { isTauri } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { supabase } from "./lib/supabase";
-import type { Platform, PublishJob, PublishResult } from "./types";
+import {
+  ensureShortFormVideo,
+  formatDuration,
+  readVideoMetadata,
+  type VideoMetadata,
+  youtubeShortValidation,
+} from "./lib/video-transform";
+import type {
+  Platform,
+  PublishJob,
+  PublishResult,
+  SocialConnection,
+} from "./types";
 
 const BUCKET = "videos";
 const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
+const PLATFORMS: Platform[] = ["youtube", "instagram", "tiktok"];
 
 const platformInfo: Record<
   Platform,
@@ -49,7 +66,9 @@ const platformInfo: Record<
 function App() {
   const inputRef = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
+  const [videoMetadata, setVideoMetadata] = useState<VideoMetadata | null>(null);
   const [caption, setCaption] = useState("");
+  const [autoAdaptVideo, setAutoAdaptVideo] = useState(true);
   const [platforms, setPlatforms] = useState<Platform[]>([
     "youtube",
     "instagram",
@@ -64,6 +83,11 @@ function App() {
   >();
   const [jobs, setJobs] = useState<PublishJob[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(true);
+  const [connections, setConnections] = useState<SocialConnection[]>([]);
+  const [loadingConnections, setLoadingConnections] = useState(true);
+  const [connectingPlatform, setConnectingPlatform] = useState<Platform | null>(
+    null,
+  );
 
   const ensureSession = useCallback(async () => {
     const { data } = await supabase.auth.getSession();
@@ -101,16 +125,56 @@ function App() {
     }
   }, [ensureSession]);
 
+  const loadConnections = useCallback(async () => {
+    setLoadingConnections(true);
+    try {
+      await ensureSession();
+      const { data, error } = await supabase.functions.invoke("social-oauth", {
+        body: { action: "status" },
+      });
+      if (error) throw error;
+      setConnections((data?.connections ?? []) as SocialConnection[]);
+    } catch (error) {
+      setNotice({ kind: "error", message: await errorMessage(error) });
+    } finally {
+      setLoadingConnections(false);
+    }
+  }, [ensureSession]);
+
   useEffect(() => {
-    void loadHistory();
-  }, [loadHistory]);
+    void Promise.all([loadHistory(), loadConnections()]);
+  }, [loadConnections, loadHistory]);
+
+  useEffect(() => {
+    const refresh = () => void loadConnections();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [loadConnections]);
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const oauth = url.searchParams.get("oauth");
+    const platform = url.searchParams.get("platform") as Platform | null;
+    if (oauth && platform && PLATFORMS.includes(platform)) {
+      setNotice({
+        kind: oauth === "connected" ? "success" : "error",
+        message: oauth === "connected"
+          ? `${platformInfo[platform].shortLabel} collegato correttamente.`
+          : `Non è stato possibile collegare ${platformInfo[platform].shortLabel}.`,
+      });
+      url.searchParams.delete("oauth");
+      url.searchParams.delete("platform");
+      window.history.replaceState({}, "", url);
+      void loadConnections();
+    }
+  }, [loadConnections]);
 
   const selectedLabels = useMemo(
     () => platforms.map((platform) => platformInfo[platform].shortLabel).join(", "),
     [platforms],
   );
 
-  function chooseFile(nextFile?: File) {
+  async function chooseFile(nextFile?: File) {
     setNotice(undefined);
     if (!nextFile) return;
     if (nextFile.type !== "video/mp4" && !nextFile.name.toLowerCase().endsWith(".mp4")) {
@@ -124,13 +188,15 @@ function App() {
       });
       return;
     }
+    const metadata = await readVideoMetadata(nextFile);
+    setVideoMetadata(metadata);
     setFile(nextFile);
   }
 
   function onDrop(event: DragEvent<HTMLButtonElement>) {
     event.preventDefault();
     setIsDragging(false);
-    chooseFile(event.dataTransfer.files[0]);
+    void chooseFile(event.dataTransfer.files[0]);
   }
 
   function togglePlatform(platform: Platform) {
@@ -140,6 +206,67 @@ function App() {
         ? current.filter((item) => item !== platform)
         : [...current, platform],
     );
+  }
+
+  async function connectPlatform(platform: Platform) {
+    setConnectingPlatform(platform);
+    setNotice(undefined);
+    try {
+      await ensureSession();
+      const isWebReturnUrl = ["http:", "https:"].includes(
+        window.location.protocol,
+      );
+      const { data, error } = await supabase.functions.invoke("social-oauth", {
+        body: {
+          action: "connect",
+          platform,
+          returnUrl: isWebReturnUrl ? window.location.href : undefined,
+        },
+      });
+      if (error) throw error;
+      if (!data?.url) throw new Error("URL OAuth non ricevuto");
+      if (isTauri()) {
+        await openUrl(data.url);
+      } else {
+        const popup = window.open(data.url, "_blank");
+        if (!popup) {
+          window.location.assign(data.url);
+        } else {
+          popup.opener = null;
+        }
+      }
+      setNotice({
+        kind: "success",
+        message: `Completa il collegamento di ${platformInfo[platform].shortLabel} nel browser.`,
+      });
+    } catch (error) {
+      setNotice({ kind: "error", message: await errorMessage(error) });
+    } finally {
+      setConnectingPlatform(null);
+    }
+  }
+
+  async function disconnectPlatform(platform: Platform) {
+    setConnectingPlatform(platform);
+    setNotice(undefined);
+    try {
+      const { error } = await supabase.functions.invoke("social-oauth", {
+        body: { action: "disconnect", platform },
+      });
+      if (error) throw error;
+      setConnections((current) =>
+        current.filter((connection) => connection.platform !== platform)
+      );
+      setPlatforms((current) => current.filter((item) => item !== platform));
+      setNotice({
+        kind: "success",
+        message: `${platformInfo[platform].shortLabel} scollegato.`,
+      });
+    } catch (error) {
+      setNotice({ kind: "error", message: await errorMessage(error) });
+    } finally {
+      setConnectingPlatform(null);
+    }
   }
 
   async function createJob(userId: string) {
@@ -207,6 +334,20 @@ function App() {
       setNotice({ kind: "error", message: "Seleziona almeno una piattaforma." });
       return;
     }
+    const disconnected = platforms.filter(
+      (platform) =>
+        !connections.some((connection) => connection.platform === platform),
+    );
+    if (disconnected.length > 0) {
+      setNotice({
+        kind: "error",
+        message: `Collega prima ${
+          disconnected.map((platform) => platformInfo[platform].shortLabel)
+            .join(", ")
+        }.`,
+      });
+      return;
+    }
 
     setIsPublishing(true);
     setUploadProgress(0);
@@ -219,9 +360,42 @@ function App() {
       const session = await ensureSession();
       jobId = await createJob(session.user.id);
 
+      let publishFile = file;
+      let publishMetadata = videoMetadata;
+      if (videoMetadata && autoAdaptVideo) {
+        try {
+          const prepared = await ensureShortFormVideo(
+            file,
+            videoMetadata,
+            (ratio) => setUploadProgress(Math.round(ratio * 100)),
+            (message) => setPhase(message),
+          );
+          publishFile = prepared.file;
+          publishMetadata = prepared.metadata;
+          if (publishFile.size > MAX_VIDEO_BYTES) {
+            throw new Error(
+              `Il video convertito supera il limite di ${formatBytes(MAX_VIDEO_BYTES)}.`,
+            );
+          }
+          if (prepared.transformed) {
+            setVideoMetadata(prepared.metadata);
+            setNotice({
+              kind: "success",
+              message: "Video convertito automaticamente in verticale full-screen 1080x1920.",
+            });
+          }
+        } catch (transformError) {
+          setNotice({
+            kind: "error",
+            message: `Adattamento verticale non riuscito, procedo con il file originale. ${await errorMessage(transformError)}`,
+          });
+        }
+      }
+
       setPhase("Caricamento sicuro del video…");
+      setUploadProgress(0);
       const { storagePath, publicUrl } = await uploadVideo(
-        file,
+        publishFile,
         session.user.id,
         session.access_token,
         jobId,
@@ -261,9 +435,12 @@ function App() {
 
       setNotice({
         kind: "success",
-        message: `Pubblicazione completata su ${selectedLabels}.`,
+        message: publishMetadata && publishMetadata.duration > 180 && platforms.includes("youtube")
+          ? `Pubblicazione completata su ${selectedLabels}. Nota: oltre 180 secondi YouTube potrebbe classificarlo come video normale.`
+          : `Pubblicazione completata su ${selectedLabels}.`,
       });
       setFile(null);
+      setVideoMetadata(null);
       setCaption("");
       if (inputRef.current) inputRef.current.value = "";
     } catch (error) {
@@ -322,7 +499,7 @@ function App() {
               ref={inputRef}
               type="file"
               accept="video/mp4,.mp4"
-              onChange={(event: ChangeEvent<HTMLInputElement>) => chooseFile(event.target.files?.[0])}
+              onChange={(event: ChangeEvent<HTMLInputElement>) => void chooseFile(event.target.files?.[0])}
             />
             <span className="drop-icon">{file ? <Film size={30} /> : <UploadCloud size={30} />}</span>
             <strong>{file ? file.name : "Trascina qui il tuo video"}</strong>
@@ -334,6 +511,19 @@ function App() {
             <small>MP4 · massimo {formatBytes(MAX_VIDEO_BYTES)}</small>
           </button>
 
+          {videoMetadata && (
+            <div className="notice" role="status">
+              <Film size={19} />
+              <span>
+                {videoMetadata.width}x{videoMetadata.height} · {formatDuration(videoMetadata.duration)}
+                {platforms.includes("youtube") && (
+                  ` · ${youtubeShortValidation(videoMetadata) ?? "idoneo per Shorts"}`
+                )}
+                {!autoAdaptVideo && videoMetadata.height <= videoMetadata.width && " · adattamento disattivato"}
+              </span>
+            </div>
+          )}
+
           <label className="field">
             <span>Caption <small>{caption.length}/2200</small></span>
             <textarea
@@ -344,6 +534,22 @@ function App() {
               onChange={(event) => setCaption(event.target.value)}
               placeholder="Racconta qualcosa su questo video…"
             />
+          </label>
+
+          <label className="toggle-row">
+            <span className="toggle-copy">
+              <strong>Adatta automaticamente in verticale</strong>
+              <small>Converte in verticale full-screen 1080x1920 prima dell'upload per Reels, TikTok e Shorts.</small>
+            </span>
+            <span className={`toggle-switch ${autoAdaptVideo ? "on" : ""}`}>
+              <input
+                type="checkbox"
+                checked={autoAdaptVideo}
+                disabled={isPublishing}
+                onChange={(event) => setAutoAdaptVideo(event.target.checked)}
+              />
+              <span className="toggle-slider" aria-hidden="true" />
+            </span>
           </label>
 
           <fieldset className="platforms" disabled={isPublishing}>
@@ -384,6 +590,69 @@ function App() {
         </section>
 
         <aside className="history-panel">
+          <section className="connections-panel">
+            <div className="section-heading">
+              <div>
+                <span className="eyebrow">ACCOUNT</span>
+                <h2>Canali collegati</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadConnections()}
+                disabled={loadingConnections}
+                aria-label="Aggiorna account"
+              >
+                <RotateCw
+                  size={17}
+                  className={loadingConnections ? "spin" : ""}
+                />
+              </button>
+            </div>
+            <div className="connection-list">
+              {(Object.keys(platformInfo) as Platform[]).map((platform) => {
+                const info = platformInfo[platform];
+                const Icon = info.icon;
+                const connection = connections.find(
+                  (item) => item.platform === platform,
+                );
+                const busy = connectingPlatform === platform;
+                return (
+                  <article className="connection-card" key={platform}>
+                    <span
+                      className="connection-icon"
+                      style={{ "--platform-color": info.color } as React.CSSProperties}
+                    >
+                      <Icon size={19} />
+                    </span>
+                    <span className="connection-copy">
+                      <strong>{info.shortLabel}</strong>
+                      <small>
+                        {connection?.account_name ??
+                          (loadingConnections ? "Verifica…" : "Non collegato")}
+                      </small>
+                    </span>
+                    <button
+                      type="button"
+                      className={connection ? "disconnect" : "connect"}
+                      disabled={busy || loadingConnections}
+                      onClick={() =>
+                        void (connection
+                          ? disconnectPlatform(platform)
+                          : connectPlatform(platform))}
+                    >
+                      {busy
+                        ? <LoaderCircle className="spin" size={14} />
+                        : connection
+                        ? <Unlink size={14} />
+                        : <Link2 size={14} />}
+                      {connection ? "Scollega" : "Collega"}
+                    </button>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+
           <div className="section-heading">
             <div><span className="eyebrow">ATTIVITÀ</span><h2>Pubblicazioni recenti</h2></div>
             <button type="button" onClick={() => void loadHistory()} disabled={loadingHistory} aria-label="Aggiorna">
